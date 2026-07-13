@@ -1135,3 +1135,60 @@ class TestRpcTokenAuthorization(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_execute_code_docker_container_config_forwards_docker_env(monkeypatch):
+    """Remote execute_code must pass terminal.docker_env into Docker containers.
+
+    The ordinary terminal path already forwards docker_env, but execute_code
+    creates its own environment through _get_or_create_env(). Without this key,
+    profile-worker execute_code probes lose configured Docker env values even
+    while mounts and other Docker settings work.
+    """
+    import tools.code_execution_tool as cet
+    import tools.terminal_tool as tt
+
+    task_id = "execute-code-docker-env-test"
+    captured = {}
+
+    class FakeEnv:
+        pass
+
+    def fake_get_env_config():
+        return {
+            "env_type": "docker",
+            "docker_image": "python:3.12-slim",
+            "cwd": "/root",
+            "timeout": 180,
+            "container_cpu": 1,
+            "container_memory": 5120,
+            "container_disk": 51200,
+            "container_persistent": True,
+            "docker_volumes": [],
+            "docker_env": {"HERMES_DOCKER_ENV_CANARY": "present"},
+            "docker_run_as_host_user": False,
+            "docker_network": True,
+            "host_cwd": None,
+        }
+
+    def fake_create_environment(**kwargs):
+        captured.update(kwargs)
+        return FakeEnv()
+
+    monkeypatch.setattr(tt, "_get_env_config", fake_get_env_config)
+    monkeypatch.setattr(tt, "_create_environment", fake_create_environment)
+    monkeypatch.setattr(tt, "_resolve_container_task_id", lambda value: value)
+    monkeypatch.setattr(tt, "_start_cleanup_thread", lambda: None)
+    with tt._env_lock:
+        tt._active_environments.pop(task_id, None)
+        tt._last_activity.pop(task_id, None)
+    with tt._creation_locks_lock:
+        tt._creation_locks.pop(task_id, None)
+
+    env, env_type = cet._get_or_create_env(task_id)
+
+    assert isinstance(env, FakeEnv)
+    assert env_type == "docker"
+    assert captured["container_config"]["docker_env"] == {
+        "HERMES_DOCKER_ENV_CANARY": "present"
+    }
