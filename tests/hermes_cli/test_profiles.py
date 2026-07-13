@@ -1896,3 +1896,15 @@ class TestProfilesToServe:
     def test_on_no_named_profiles_returns_just_default(self, profile_env):
         serve = profiles_to_serve(multiplex=True)
         assert [n for n, _ in serve] == ["default"]
+
+    def test_on_skips_profiles_with_gateway_serve_false(self, profile_env):
+        create_profile("matrixbot", no_alias=True)
+        create_profile("coder", no_alias=True)
+        (get_profile_dir("matrixbot") / "config.yaml").write_text(
+            "gateway:\n  serve: false\n"
+        )
+
+        serve = dict(profiles_to_serve(multiplex=True))
+
+        assert set(serve) == {"default", "coder"}
+        assert "matrixbot" not in serve

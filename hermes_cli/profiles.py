@@ -32,6 +32,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import List, Optional, Tuple
 
+import yaml
+
 from agent.skill_utils import is_excluded_skill_path
 
 _PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -946,6 +948,30 @@ def list_profiles() -> List[ProfileInfo]:
     return profiles
 
 
+def _profile_gateway_serve_enabled(profile_home: Path) -> bool:
+    """Return whether a named profile should be served by the multiplex gateway.
+
+    Multiplexing is opt-out so existing profiles keep working, but profiles may
+    set ``gateway.serve: false`` in their own config.yaml to avoid starting
+    profile-scoped adapters that they do not want this gateway process to own.
+    Malformed or unreadable config preserves the historical default (serve).
+    """
+    config_path = profile_home / "config.yaml"
+    try:
+        data = yaml.safe_load(config_path.read_text()) if config_path.exists() else None
+    except Exception:
+        return True
+    if not isinstance(data, dict):
+        return True
+    gateway_cfg = data.get("gateway")
+    if not isinstance(gateway_cfg, dict) or "serve" not in gateway_cfg:
+        return True
+    value = gateway_cfg.get("serve")
+    if isinstance(value, str):
+        return value.strip().lower() not in {"0", "false", "no", "off"}
+    return bool(value)
+
+
 def profiles_to_serve(multiplex: bool) -> List[Tuple[str, Path]]:
     """Return the ``(profile_name, hermes_home)`` pairs a gateway should serve.
 
@@ -981,6 +1007,8 @@ def profiles_to_serve(multiplex: bool) -> List[Tuple[str, Path]]:
             if name == "default":
                 continue  # default is the built-in entry already added above
             if not _PROFILE_ID_RE.match(name):
+                continue
+            if not _profile_gateway_serve_enabled(entry):
                 continue
             serve.append((name, entry))
 

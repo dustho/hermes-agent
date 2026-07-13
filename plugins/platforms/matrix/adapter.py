@@ -791,20 +791,26 @@ class MatrixAdapter(BasePlatformAdapter):
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.MATRIX)
 
+        profile_scoped = bool(config.extra.get("_matrix_profile_scoped"))
         self._homeserver: str = (
-            config.extra.get("homeserver", "") or os.getenv("MATRIX_HOMESERVER", "")
+            config.extra.get("homeserver", "")
+            or ("" if profile_scoped else os.getenv("MATRIX_HOMESERVER", ""))
         ).rstrip("/")
-        self._access_token: str = config.token or os.getenv("MATRIX_ACCESS_TOKEN", "")
-        self._user_id: str = config.extra.get("user_id", "") or os.getenv(
-            "MATRIX_USER_ID", ""
+        self._access_token: str = (
+            config.token
+            or config.extra.get("access_token", "")
+            or ("" if profile_scoped else os.getenv("MATRIX_ACCESS_TOKEN", ""))
         )
-        self._password: str = config.extra.get("password", "") or os.getenv(
-            "MATRIX_PASSWORD", ""
+        self._user_id: str = config.extra.get("user_id", "") or (
+            "" if profile_scoped else os.getenv("MATRIX_USER_ID", "")
+        )
+        self._password: str = config.extra.get("password", "") or (
+            "" if profile_scoped else os.getenv("MATRIX_PASSWORD", "")
         )
         self._e2ee_mode: str = _resolve_e2ee_mode(config.extra)
         self._encryption: bool = self._e2ee_mode != "off"
-        self._device_id: str = config.extra.get("device_id", "") or os.getenv(
-            "MATRIX_DEVICE_ID", ""
+        self._device_id: str = config.extra.get("device_id", "") or (
+            "" if profile_scoped else os.getenv("MATRIX_DEVICE_ID", "")
         )
         self._device_id_unverified: bool = False
 
@@ -4526,12 +4532,24 @@ def interactive_setup() -> None:
 
 
 def _apply_yaml_config(yaml_cfg: dict, matrix_cfg: dict) -> dict | None:
-    """Translate config.yaml matrix: keys into MATRIX_* env vars.
+    """Translate config.yaml matrix keys into profile-scoped config/env vars.
 
-    Implements the apply_yaml_config_fn contract (#24849). Mirrors the legacy
-    matrix_cfg block from gateway/config.py::load_gateway_config(). Env vars
-    take precedence over YAML. Returns None — everything flows through env.
+    Credentials from config.yaml are returned as PlatformConfig.extra so a
+    multiplexed profile does not inherit another profile's MATRIX_* process env.
+    Non-secret runtime toggles still mirror the legacy env bridge.
     """
+    seeded: dict[str, Any] = {}
+    if "homeserver" in matrix_cfg:
+        seeded["homeserver"] = str(matrix_cfg["homeserver"]).rstrip("/")
+    token = matrix_cfg.get("access_token") or matrix_cfg.get("token")
+    if token:
+        seeded["access_token"] = str(token)
+    for src_key in ("password", "user_id", "device_id"):
+        if matrix_cfg.get(src_key):
+            seeded[src_key] = str(matrix_cfg[src_key])
+    if seeded:
+        seeded["_matrix_profile_scoped"] = True
+
     if "require_mention" in matrix_cfg and not os.getenv("MATRIX_REQUIRE_MENTION"):
         os.environ["MATRIX_REQUIRE_MENTION"] = str(matrix_cfg["require_mention"]).lower()
     au = matrix_cfg.get("allowed_users")
@@ -4562,7 +4580,7 @@ def _apply_yaml_config(yaml_cfg: dict, matrix_cfg: dict) -> dict | None:
         os.environ["MATRIX_AUTO_THREAD"] = str(matrix_cfg["auto_thread"]).lower()
     if "dm_mention_threads" in matrix_cfg and not os.getenv("MATRIX_DM_MENTION_THREADS"):
         os.environ["MATRIX_DM_MENTION_THREADS"] = str(matrix_cfg["dm_mention_threads"]).lower()
-    return None
+    return seeded or None
 
 
 def _is_connected(config) -> bool:
@@ -4576,11 +4594,16 @@ def _is_connected(config) -> bool:
     """
     extra = getattr(config, "extra", {}) or {}
     import hermes_cli.gateway as gateway_mod
-    homeserver = extra.get("homeserver") or gateway_mod.get_env_value("MATRIX_HOMESERVER") or ""
+    profile_scoped = bool(extra.get("_matrix_profile_scoped"))
+    homeserver = extra.get("homeserver") or (
+        "" if profile_scoped else gateway_mod.get_env_value("MATRIX_HOMESERVER") or ""
+    )
     token = (
         getattr(config, "token", None)
-        or gateway_mod.get_env_value("MATRIX_ACCESS_TOKEN")
-        or gateway_mod.get_env_value("MATRIX_PASSWORD")
+        or extra.get("access_token")
+        or extra.get("password")
+        or ("" if profile_scoped else gateway_mod.get_env_value("MATRIX_ACCESS_TOKEN"))
+        or ("" if profile_scoped else gateway_mod.get_env_value("MATRIX_PASSWORD"))
         or ""
     )
     return bool(str(homeserver).strip() and str(token).strip())
