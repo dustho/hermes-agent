@@ -192,6 +192,69 @@ def test_is_external_skill_path_matches_configured_external_dir(tmp_path, monkey
     assert is_external_skill_path(local_skills / "local-skill" / "SKILL.md") is False
 
 
+def test_external_dirs_honor_managed_scope_overlay(tmp_path, monkeypatch):
+    from agent import skill_utils
+    from hermes_cli import managed_scope
+
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    user_external = tmp_path / "user-external"
+    managed_external = tmp_path / "managed-external"
+    user_external.mkdir()
+    managed_external.mkdir()
+    (hermes_home / "config.yaml").write_text(
+        f"skills:\n  external_dirs:\n    - {user_external}\n",
+        encoding="utf-8",
+    )
+    managed_dir = tmp_path / "managed"
+    managed_dir.mkdir()
+    (managed_dir / "config.yaml").write_text(
+        f"skills:\n  external_dirs:\n    - {managed_external}\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed_dir))
+    managed_scope.invalidate_managed_cache()
+    skill_utils._external_dirs_cache_clear()
+
+    assert get_external_skills_dirs() == [managed_external.resolve()]
+
+
+def test_external_dirs_cache_invalidates_on_managed_scope_edit(tmp_path, monkeypatch):
+    from agent import skill_utils
+    from hermes_cli import managed_scope
+
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    first_external = tmp_path / "first-external"
+    second_external = tmp_path / "second-external"
+    first_external.mkdir()
+    second_external.mkdir()
+    (hermes_home / "config.yaml").write_text("skills:\n  external_dirs: []\n", encoding="utf-8")
+    managed_dir = tmp_path / "managed"
+    managed_dir.mkdir()
+    managed_config = managed_dir / "config.yaml"
+    managed_config.write_text(
+        f"skills:\n  external_dirs:\n    - {first_external}\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed_dir))
+    managed_scope.invalidate_managed_cache()
+    skill_utils._external_dirs_cache_clear()
+    assert get_external_skills_dirs() == [first_external.resolve()]
+
+    managed_config.write_text(
+        f"skills:\n  external_dirs:\n    - {second_external}\n",
+        encoding="utf-8",
+    )
+    managed_scope.invalidate_managed_cache()
+
+    assert get_external_skills_dirs() == [second_external.resolve()]
+
+
 def test_iter_skill_index_files_prunes_skill_support_dirs(tmp_path):
     """Archived package SKILL.md files under support dirs are not active skills."""
     real = tmp_path / "umbrella"

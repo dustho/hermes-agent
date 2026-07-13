@@ -327,13 +327,26 @@ def _load_raw_config() -> Dict[str, Any]:
     win without pulling the heavier CLI config stack into startup.
     """
     config_path = get_config_path()
-    if not config_path.exists():
-        return {}
     try:
         stat = config_path.stat()
-        cache_key = (str(config_path), stat.st_mtime_ns, stat.st_size)
+        user_sig = (stat.st_mtime_ns, stat.st_size)
     except OSError:
-        cache_key = None
+        user_sig = (0, 0)
+    try:
+        from hermes_cli import managed_scope
+
+        managed_dir = managed_scope.get_managed_dir()
+        managed_cfg = (managed_dir / "config.yaml") if managed_dir else None
+        managed_stat = managed_cfg.stat() if managed_cfg else None
+        managed_sig = (
+            (managed_stat.st_mtime_ns, managed_stat.st_size)
+            if managed_stat
+            else (0, 0)
+        )
+    except OSError:
+        managed_sig = (0, 0)
+
+    cache_key = (str(config_path), user_sig[0], user_sig[1], managed_sig[0], managed_sig[1])
 
     if cache_key is not None:
         cached = _RAW_CONFIG_CACHE.get(cache_key)
@@ -341,16 +354,22 @@ def _load_raw_config() -> Dict[str, Any]:
             return cached
 
     try:
-        parsed = yaml_load(config_path.read_text(encoding="utf-8"))
+        parsed = yaml_load(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
     except Exception as e:
         logger.debug("Could not read skill config %s: %s", config_path, e)
-        return {}
+        parsed = {}
     if not isinstance(parsed, dict):
-        return {}
+        parsed = {}
 
-    if cache_key is not None:
-        _RAW_CONFIG_CACHE.clear()
-        _RAW_CONFIG_CACHE[cache_key] = parsed
+    try:
+        from hermes_cli import managed_scope
+
+        parsed = managed_scope.apply_managed_overlay(parsed)
+    except Exception:
+        logger.debug("Could not apply managed skill config overlay", exc_info=True)
+
+    _RAW_CONFIG_CACHE.clear()
+    _RAW_CONFIG_CACHE[cache_key] = parsed
     return parsed
 
 
@@ -402,8 +421,8 @@ def _normalize_string_set(values) -> Set[str]:
 
 # ── External skills directories ──────────────────────────────────────────
 
-# (config_path_str, mtime_ns) -> resolved external dirs list.  Keyed by
-# mtime_ns so a config.yaml edit mid-run is picked up automatically;
+# (config_path_str, user_mtime_ns, managed_mtime_ns) -> resolved external dirs
+# list.  Keyed by mtime_ns so a config.yaml edit mid-run is picked up automatically;
 # otherwise every call would re-read + re-YAML-parse the 15KB config,
 # which becomes the dominant cost of ``hermes`` startup when ~120 skills
 # each trigger a category lookup during banner construction (10+ seconds
@@ -430,22 +449,39 @@ def get_external_skills_dirs() -> List[Path]:
     when the cache is absent.
     """
     config_path = get_config_path()
-    if not config_path.exists():
-        return []
 
-    # Cache key: (absolute path, mtime_ns).  stat() is ~2us vs ~85ms for
-    # the full YAML parse, so the fast path is nearly free.
+    # Cache key mirrors _load_raw_config and includes managed-scope config so an
+    # admin update to skills.external_dirs invalidates this derived list.
     try:
         stat = config_path.stat()
-        cache_key: Tuple[str, int] = (str(config_path), stat.st_mtime_ns)
+        user_sig = (stat.st_mtime_ns, stat.st_size)
     except OSError:
-        cache_key = None  # type: ignore[assignment]
+        user_sig = (0, 0)
+    try:
+        from hermes_cli import managed_scope
 
-    if cache_key is not None:
-        cached = _EXTERNAL_DIRS_CACHE.get(cache_key)
-        if cached is not None:
-            # Return a copy so callers can't mutate the cached list.
-            return list(cached)
+        managed_dir = managed_scope.get_managed_dir()
+        managed_cfg = (managed_dir / "config.yaml") if managed_dir else None
+        managed_stat = managed_cfg.stat() if managed_cfg else None
+        managed_sig = (
+            (managed_stat.st_mtime_ns, managed_stat.st_size)
+            if managed_stat
+            else (0, 0)
+        )
+    except OSError:
+        managed_sig = (0, 0)
+    cache_key: Tuple[str, int, int, int, int] = (
+        str(config_path),
+        user_sig[0],
+        user_sig[1],
+        managed_sig[0],
+        managed_sig[1],
+    )
+
+    cached = _EXTERNAL_DIRS_CACHE.get(cache_key)
+    if cached is not None:
+        # Return a copy so callers can't mutate the cached list.
+        return list(cached)
 
     parsed = _load_raw_config()
     if not parsed:
@@ -458,8 +494,7 @@ def get_external_skills_dirs() -> List[Path]:
     raw_dirs = skills_cfg.get("external_dirs")
     if not raw_dirs:
         result: List[Path] = []
-        if cache_key is not None:
-            _EXTERNAL_DIRS_CACHE[cache_key] = list(result)
+        _EXTERNAL_DIRS_CACHE[cache_key] = list(result)
         return result
     if isinstance(raw_dirs, str):
         raw_dirs = [raw_dirs]
@@ -495,8 +530,7 @@ def get_external_skills_dirs() -> List[Path]:
         else:
             logger.debug("External skills dir does not exist, skipping: %s", p)
 
-    if cache_key is not None:
-        _EXTERNAL_DIRS_CACHE[cache_key] = list(result)
+    _EXTERNAL_DIRS_CACHE[cache_key] = list(result)
     return result
 
 
