@@ -403,6 +403,42 @@ _MATRIX_CAPABILITIES: Dict[str, str] = {
 }
 
 
+def _matrix_profile_value(
+    extra: dict[str, Any], key: str, env_name: str, profile_scoped: bool, default: Any = ""
+) -> Any:
+    """Return a Matrix config value, avoiding env fallback for profile-scoped configs."""
+    if key in extra:
+        return extra.get(key)
+    if profile_scoped:
+        return default
+    return os.getenv(env_name, default)
+
+
+def _matrix_csv_set(raw: Any) -> Set[str]:
+    """Parse a YAML list or comma-separated Matrix config value into a set."""
+    if raw is None:
+        return set()
+    if isinstance(raw, list):
+        return {str(value).strip() for value in raw if str(value).strip()}
+    return {part.strip() for part in str(raw).split(",") if part.strip()}
+
+
+def _matrix_bool(raw: Any, default: bool) -> bool:
+    """Parse Matrix bool-ish config values with an explicit default."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered in {"true", "1", "yes", "on"}:
+            return True
+        if lowered in {"false", "0", "no", "off"}:
+            return False
+        return default
+    return bool(raw)
+
+
 def get_matrix_capabilities() -> Dict[str, str]:
     """Return Matrix gateway capabilities for docs and release checks."""
     return dict(_MATRIX_CAPABILITIES)
@@ -861,50 +897,85 @@ class MatrixAdapter(BasePlatformAdapter):
         # Mention/thread gating — parsed once from config.extra or env vars.
         self._require_mention: bool = self._parse_require_mention(config)
         self._thread_require_mention: bool = self._parse_thread_require_mention(config)
-        free_rooms_raw = config.extra.get("free_response_rooms")
-        if free_rooms_raw is None:
-            free_rooms_raw = os.getenv("MATRIX_FREE_RESPONSE_ROOMS", "")
-        if isinstance(free_rooms_raw, list):
-            self._free_rooms: Set[str] = {
-                str(r).strip() for r in free_rooms_raw if str(r).strip()
-            }
-        else:
-            self._free_rooms: Set[str] = {
-                r.strip() for r in str(free_rooms_raw).split(",") if r.strip()
-            }
-        # If non-empty, bot ONLY responds in these rooms (whitelist); DMs exempt.
-        allowed_rooms_raw = config.extra.get("allowed_rooms")
-        if allowed_rooms_raw is None:
-            allowed_rooms_raw = os.getenv("MATRIX_ALLOWED_ROOMS", "")
-        if isinstance(allowed_rooms_raw, list):
-            self._allowed_rooms: Set[str] = {
-                str(r).strip() for r in allowed_rooms_raw if str(r).strip()
-            }
-        else:
-            self._allowed_rooms: Set[str] = {
-                r.strip() for r in str(allowed_rooms_raw).split(",") if r.strip()
-            }
-        self._allow_room_mentions: bool = os.getenv(
-            "MATRIX_ALLOW_ROOM_MENTIONS", "false"
-        ).lower() in ("true", "1", "yes")
-        self._auto_thread: bool = os.getenv("MATRIX_AUTO_THREAD", "true").lower() in (
-            "true",
-            "1",
-            "yes",
+        free_rooms_raw = _matrix_profile_value(
+            config.extra,
+            "free_response_rooms",
+            "MATRIX_FREE_RESPONSE_ROOMS",
+            profile_scoped,
+            "",
         )
-        self._dm_auto_thread: bool = os.getenv(
-            "MATRIX_DM_AUTO_THREAD", "false"
-        ).lower() in {"true", "1", "yes"}
-        self._dm_mention_threads: bool = os.getenv(
-            "MATRIX_DM_MENTION_THREADS", "false"
-        ).lower() in ("true", "1", "yes")
-        raw_session_scope = os.getenv("MATRIX_SESSION_SCOPE", "auto").strip().lower()
+        self._free_rooms: Set[str] = _matrix_csv_set(free_rooms_raw)
+        # If non-empty, bot ONLY responds in these rooms (whitelist); DMs exempt.
+        allowed_rooms_raw = _matrix_profile_value(
+            config.extra,
+            "allowed_rooms",
+            "MATRIX_ALLOWED_ROOMS",
+            profile_scoped,
+            "",
+        )
+        self._allowed_rooms: Set[str] = _matrix_csv_set(allowed_rooms_raw)
+        self._allow_room_mentions: bool = _matrix_bool(
+            _matrix_profile_value(
+                config.extra,
+                "allow_room_mentions",
+                "MATRIX_ALLOW_ROOM_MENTIONS",
+                profile_scoped,
+                None,
+            ),
+            False,
+        )
+        self._auto_thread: bool = _matrix_bool(
+            _matrix_profile_value(
+                config.extra,
+                "auto_thread",
+                "MATRIX_AUTO_THREAD",
+                profile_scoped,
+                None,
+            ),
+            True,
+        )
+        self._dm_auto_thread: bool = _matrix_bool(
+            _matrix_profile_value(
+                config.extra,
+                "dm_auto_thread",
+                "MATRIX_DM_AUTO_THREAD",
+                profile_scoped,
+                None,
+            ),
+            False,
+        )
+        self._dm_mention_threads: bool = _matrix_bool(
+            _matrix_profile_value(
+                config.extra,
+                "dm_mention_threads",
+                "MATRIX_DM_MENTION_THREADS",
+                profile_scoped,
+                None,
+            ),
+            False,
+        )
+        raw_session_scope = str(
+            _matrix_profile_value(
+                config.extra,
+                "session_scope",
+                "MATRIX_SESSION_SCOPE",
+                profile_scoped,
+                "auto",
+            )
+        ).strip().lower()
         self._matrix_session_scope = (
             raw_session_scope if raw_session_scope in {"auto", "room", "thread"} else "auto"
         )
-        self._process_notices: bool = os.getenv(
-            "MATRIX_PROCESS_NOTICES", "false"
-        ).lower() in ("true", "1", "yes")
+        self._process_notices: bool = _matrix_bool(
+            _matrix_profile_value(
+                config.extra,
+                "process_notices",
+                "MATRIX_PROCESS_NOTICES",
+                profile_scoped,
+                None,
+            ),
+            False,
+        )
 
         # Reactions: configurable via MATRIX_REACTIONS (default: true).
         self._reactions_enabled: bool = os.getenv(
@@ -960,14 +1031,24 @@ class MatrixAdapter(BasePlatformAdapter):
         except ValueError:
             self._approval_timeout_seconds = 300
         self._model_picker_prompts_by_event: Dict[str, _MatrixModelPickerPrompt] = {}
-        allowed_users_raw = os.getenv("MATRIX_ALLOWED_USERS", "")
-        self._allowed_user_ids: Set[str] = {
-            u.strip() for u in allowed_users_raw.split(",") if u.strip()
-        }
+        allowed_users_raw = _matrix_profile_value(
+            config.extra,
+            "allowed_users",
+            "MATRIX_ALLOWED_USERS",
+            profile_scoped,
+            "",
+        )
+        self._allowed_user_ids: Set[str] = _matrix_csv_set(allowed_users_raw)
         self._allowed_room_ids: Set[str] = set(self._allowed_rooms)
-        ignore_patterns_raw = os.getenv("MATRIX_IGNORE_USER_PATTERNS", "")
+        ignore_patterns_raw = _matrix_profile_value(
+            config.extra,
+            "ignore_user_patterns",
+            "MATRIX_IGNORE_USER_PATTERNS",
+            profile_scoped,
+            "",
+        )
         self._ignored_user_patterns: list[re.Pattern[str]] = []
-        for pattern in (p.strip() for p in ignore_patterns_raw.split(",") if p.strip()):
+        for pattern in _matrix_csv_set(ignore_patterns_raw):
             try:
                 self._ignored_user_patterns.append(re.compile(pattern))
             except re.error as exc:
@@ -1005,6 +1086,8 @@ class MatrixAdapter(BasePlatformAdapter):
             if isinstance(configured, str):
                 return configured.lower() not in {"false", "0", "no", "off"}
             return bool(configured)
+        if bool(config.extra.get("_matrix_profile_scoped")):
+            return True
         return os.getenv(
             "MATRIX_REQUIRE_MENTION", "true"
         ).lower() not in {"false", "0", "no", "off"}
@@ -1026,6 +1109,8 @@ class MatrixAdapter(BasePlatformAdapter):
                 return configured.lower() not in {"false", "0", "no", "off"}
             # int, float, etc. — truthiness fallback
             return bool(configured)
+        if bool(config.extra.get("_matrix_profile_scoped")):
+            return False
         return os.getenv(
             "MATRIX_THREAD_REQUIRE_MENTION", "false"
         ).lower() in {"true", "1", "yes", "on"}
@@ -4547,11 +4632,30 @@ def _apply_yaml_config(yaml_cfg: dict, matrix_cfg: dict) -> dict | None:
     for src_key in ("password", "user_id", "device_id"):
         if matrix_cfg.get(src_key):
             seeded[src_key] = str(matrix_cfg[src_key])
+    profile_local_keys = (
+        "allowed_users",
+        "allowed_rooms",
+        "require_mention",
+        "free_response_rooms",
+        "thread_require_mention",
+        "ignore_user_patterns",
+        "process_notices",
+        "session_scope",
+        "auto_thread",
+        "dm_auto_thread",
+        "dm_mention_threads",
+        "allow_room_mentions",
+    )
+    for key in profile_local_keys:
+        if key in matrix_cfg:
+            seeded[key] = matrix_cfg[key]
     if seeded:
         seeded["_matrix_profile_scoped"] = True
 
     if "require_mention" in matrix_cfg and not os.getenv("MATRIX_REQUIRE_MENTION"):
         os.environ["MATRIX_REQUIRE_MENTION"] = str(matrix_cfg["require_mention"]).lower()
+    if "thread_require_mention" in matrix_cfg and not os.getenv("MATRIX_THREAD_REQUIRE_MENTION"):
+        os.environ["MATRIX_THREAD_REQUIRE_MENTION"] = str(matrix_cfg["thread_require_mention"]).lower()
     au = matrix_cfg.get("allowed_users")
     if au is not None and not os.getenv("MATRIX_ALLOWED_USERS"):
         if isinstance(au, list):
@@ -4578,8 +4682,12 @@ def _apply_yaml_config(yaml_cfg: dict, matrix_cfg: dict) -> dict | None:
         os.environ["MATRIX_SESSION_SCOPE"] = str(matrix_cfg["session_scope"]).lower()
     if "auto_thread" in matrix_cfg and not os.getenv("MATRIX_AUTO_THREAD"):
         os.environ["MATRIX_AUTO_THREAD"] = str(matrix_cfg["auto_thread"]).lower()
+    if "dm_auto_thread" in matrix_cfg and not os.getenv("MATRIX_DM_AUTO_THREAD"):
+        os.environ["MATRIX_DM_AUTO_THREAD"] = str(matrix_cfg["dm_auto_thread"]).lower()
     if "dm_mention_threads" in matrix_cfg and not os.getenv("MATRIX_DM_MENTION_THREADS"):
         os.environ["MATRIX_DM_MENTION_THREADS"] = str(matrix_cfg["dm_mention_threads"]).lower()
+    if "allow_room_mentions" in matrix_cfg and not os.getenv("MATRIX_ALLOW_ROOM_MENTIONS"):
+        os.environ["MATRIX_ALLOW_ROOM_MENTIONS"] = str(matrix_cfg["allow_room_mentions"]).lower()
     return seeded or None
 
 
