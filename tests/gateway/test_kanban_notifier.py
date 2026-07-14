@@ -5,6 +5,8 @@ from pathlib import Path
 from gateway.config import Platform
 from gateway.run import GatewayRunner
 from hermes_cli import kanban_db as kb
+from hermes_cli.workflows.models import WorkflowPolicyDecision
+from hermes_cli.workflows.policy import register_workflow_policy, unregister_workflow_policy
 
 
 class RecordingAdapter:
@@ -20,6 +22,24 @@ class DisconnectedAdapters(dict):
 
     def get(self, key, default=None):
         return None
+
+
+class DummyNotificationWorkflowPolicy:
+    workflow_type = "dummy_notification_workflow"
+
+    def __init__(self, *, raise_on_notification=False):
+        self.raise_on_notification = raise_on_notification
+
+    def before_task_create(self, *, conn, task):
+        return WorkflowPolicyDecision.allow()
+
+    def before_task_complete(self, *, conn, task, summary, metadata):
+        return WorkflowPolicyDecision.allow()
+
+    def format_task_notification(self, *, task, event, default_message, board):
+        if self.raise_on_notification:
+            raise RuntimeError("dummy notification formatter failed")
+        return f"◇ dummy workflow {event.kind}: {task.id} on {board or 'default'}"
 
 
 async def _run_one_notifier_tick(monkeypatch, runner):
@@ -49,6 +69,23 @@ def _create_completed_subscription(summary="done once"):
         tid = kb.create_task(conn, title="notify once", assignee="worker")
         kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
         kb.complete_task(conn, tid, summary=summary)
+        return tid
+    finally:
+        conn.close()
+
+
+def _create_dummy_workflow_subscription(policy):
+    register_workflow_policy(policy)
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(
+            conn,
+            title="custom notification",
+            assignee="worker",
+            workflow_type=policy.workflow_type,
+        )
+        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        kb.complete_task(conn, tid, summary="dummy done")
         return tid
     finally:
         conn.close()
@@ -86,6 +123,74 @@ def test_kanban_notifier_dedupes_board_slugs_pointing_to_same_db(tmp_path, monke
     assert len(adapter.sent) == 1
     assert "Kanban" in adapter.sent[0]["text"]
     assert tid in adapter.sent[0]["text"]
+
+
+def test_kanban_notifier_uses_registered_workflow_notification_formatter(tmp_path, monkeypatch):
+    db_path = tmp_path / "workflow-notification.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    policy = DummyNotificationWorkflowPolicy()
+    tid = _create_dummy_workflow_subscription(policy)
+
+    try:
+        adapter = RecordingAdapter()
+        asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    finally:
+        unregister_workflow_policy(policy.workflow_type)
+
+    assert len(adapter.sent) == 1
+    assert adapter.sent[0]["text"] == f"◇ dummy workflow completed: {tid} on default"
+
+
+def test_kanban_notifier_falls_back_when_workflow_formatter_raises(
+    tmp_path,
+    monkeypatch,
+):
+    db_path = tmp_path / "workflow-notification-fallback.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    policy = DummyNotificationWorkflowPolicy(raise_on_notification=True)
+    tid = _create_dummy_workflow_subscription(policy)
+
+    try:
+        adapter = RecordingAdapter()
+        asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    finally:
+        unregister_workflow_policy(policy.workflow_type)
+
+    assert len(adapter.sent) == 1
+    assert "Kanban" in adapter.sent[0]["text"]
+    assert "dummy workflow" not in adapter.sent[0]["text"]
+    assert tid in adapter.sent[0]["text"]
+
+
+def test_kanban_notifier_isolates_unregistered_workflow_notification_adapter(
+    tmp_path,
+    monkeypatch,
+):
+    db_path = tmp_path / "workflow-notification-unregistered.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        conn.execute(
+            """
+            INSERT INTO tasks (id, title, assignee, status, priority, created_at, workflow_type)
+            VALUES ('t_legacy_custom', 'legacy custom workflow', 'worker', 'ready', 0, 1, 'missing_workflow')
+            """,
+        )
+        kb.add_notify_sub(conn, task_id="t_legacy_custom", platform="telegram", chat_id="chat-1")
+        kb._append_event(conn, "t_legacy_custom", kind="completed")
+        conn.commit()
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+
+    assert len(adapter.sent) == 1
+    assert "Kanban" in adapter.sent[0]["text"]
+    assert "t_legacy_custom" in adapter.sent[0]["text"]
 
 
 def test_kanban_notifier_claim_prevents_second_watcher_send(tmp_path, monkeypatch):

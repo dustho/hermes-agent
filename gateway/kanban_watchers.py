@@ -25,6 +25,64 @@ from agent.i18n import t
 logger = logging.getLogger("gateway.run")
 
 
+def _format_workflow_notification_message(
+    *,
+    task,
+    event,
+    default_message: str,
+    board: Optional[str],
+) -> str:
+    """Let a registered generic workflow policy customize a Kanban ping.
+
+    Public contract: a non-standard workflow policy may expose
+    ``format_task_notification(task=..., event=..., default_message=..., board=...)``
+    and return a non-empty string. Standard tasks, unregistered legacy workflow
+    rows, policies without the hook, invalid hook returns, and hook exceptions all
+    preserve the default Kanban notification path. This keeps workflow-specific
+    notification failures isolated from ordinary Kanban delivery.
+    """
+    if task is None:
+        return default_message
+    try:
+        from hermes_cli.workflows.policy import workflow_policy_for_task
+
+        policy = workflow_policy_for_task(task)
+    except Exception as exc:
+        logger.debug(
+            "kanban notifier: workflow notification policy unavailable for %s: %s",
+            getattr(task, "id", "<unknown>"),
+            exc,
+        )
+        return default_message
+    if policy is None:
+        return default_message
+    formatter = getattr(policy, "format_task_notification", None)
+    if formatter is None:
+        return default_message
+    try:
+        formatted = formatter(
+            task=task,
+            event=event,
+            default_message=default_message,
+            board=board,
+        )
+    except Exception as exc:
+        logger.warning(
+            "kanban notifier: workflow notification formatter failed for %s: %s",
+            getattr(task, "id", "<unknown>"),
+            exc,
+        )
+        return default_message
+    if isinstance(formatted, str) and formatted.strip():
+        return formatted
+    logger.warning(
+        "kanban notifier: workflow notification formatter for %s returned %r; using default message",
+        getattr(task, "id", "<unknown>"),
+        type(formatted).__name__,
+    )
+    return default_message
+
+
 def _resolve_auto_decompose_settings(
     load_config: Callable[[], Any],
 ) -> "tuple[bool, int]":
@@ -405,6 +463,12 @@ class GatewayKanbanWatchersMixin:
                             # internal transition. They are also excluded from
                             # _WAKE_KINDS below, so they never wake the creator.
                             continue
+                        msg = _format_workflow_notification_message(
+                            task=task,
+                            event=ev,
+                            default_message=msg,
+                            board=board_slug,
+                        )
                         metadata: dict[str, Any] = {}
                         if sub.get("thread_id"):
                             metadata["thread_id"] = sub["thread_id"]
