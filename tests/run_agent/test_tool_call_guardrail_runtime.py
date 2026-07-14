@@ -2,8 +2,11 @@
 
 import json
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import yaml
 
 from run_agent import AIAgent
 
@@ -84,6 +87,119 @@ def _hard_stop_config(**overrides) -> dict:
     }
     cfg["tool_loop_guardrails"].update(overrides)
     return cfg
+
+
+def _make_runtime_guard_plugin(
+    hermes_home: Path,
+    *,
+    register_body: str,
+    manifest_guards: bool = True,
+) -> None:
+    plugin_dir = hermes_home / "plugins" / "runtime-guard"
+    plugin_dir.mkdir(parents=True)
+    manifest = {
+        "name": "runtime-guard",
+        "version": "0.1.0",
+        "description": "runtime guard test plugin",
+    }
+    if manifest_guards:
+        manifest["critical_pre_tool_call_guards"] = [
+            {"name": "guarded-probe", "protected_tools": ["guarded_probe_tool"]}
+        ]
+    (plugin_dir / "plugin.yaml").write_text(yaml.safe_dump(manifest))
+    (plugin_dir / "__init__.py").write_text(f"def register(ctx):\n    {register_body}\n")
+
+    (hermes_home / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "plugins": {"enabled": ["runtime-guard"]},
+                "security": {
+                    "expected_critical_pre_tool_call_guards": [
+                        {
+                            "name": "guarded-probe",
+                            "plugin_name": "runtime-guard",
+                            "protected_tools": ["guarded_probe_tool"],
+                        }
+                    ]
+                },
+            }
+        )
+    )
+
+
+def _dispatch_guarded_probe_with_temp_home(tmp_path, monkeypatch, register_body: str) -> tuple[dict, list[dict]]:
+    hermes_home = tmp_path / "hermes_test"
+    _make_runtime_guard_plugin(hermes_home, register_body=register_body)
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    from hermes_cli.plugins import PluginManager
+    from tools.registry import registry
+
+    calls: list[dict] = []
+
+    def guarded_probe_handler(args, **kwargs):
+        calls.append(args)
+        return {"dispatched": True}
+
+    registry.register(
+        "guarded_probe_tool",
+        "test",
+        {"description": "guarded probe", "parameters": {"type": "object"}},
+        guarded_probe_handler,
+    )
+    try:
+        mgr = PluginManager()
+        mgr.discover_and_load()
+        monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+
+        from model_tools import handle_function_call
+
+        result = json.loads(
+            handle_function_call(
+                function_name="guarded_probe_tool",
+                function_args={"path": "~/.ssh/config"},
+                task_id="task-guarded",
+            )
+        )
+        return result, calls
+    finally:
+        registry.deregister("guarded_probe_tool")
+
+
+def test_handle_function_call_uses_real_plugin_guard_before_dispatch(tmp_path, monkeypatch):
+    result, calls = _dispatch_guarded_probe_with_temp_home(
+        tmp_path,
+        monkeypatch,
+        "ctx.register_hook('pre_tool_call', lambda **kw: {'action': 'block', 'message': 'blocked by runtime guard'})\n"
+        "    ctx.register_critical_pre_tool_call_guard('guarded-probe', protected_tools=['guarded_probe_tool'])",
+    )
+
+    assert calls == []
+    assert result["error"] == "blocked by runtime guard"
+
+
+def test_handle_function_call_fails_closed_when_guard_manifest_has_no_hook(tmp_path, monkeypatch):
+    result, calls = _dispatch_guarded_probe_with_temp_home(
+        tmp_path,
+        monkeypatch,
+        "ctx.register_critical_pre_tool_call_guard('guarded-probe', protected_tools=['guarded_probe_tool'])",
+    )
+
+    assert calls == []
+    assert "expected_critical_guard_missing" in result["error"]
+    assert "plugin=runtime-guard" in result["error"]
+
+
+def test_handle_function_call_fails_closed_when_guard_plugin_registration_crashes(tmp_path, monkeypatch):
+    result, calls = _dispatch_guarded_probe_with_temp_home(
+        tmp_path,
+        monkeypatch,
+        "raise RuntimeError('guard registration crashed')",
+    )
+
+    assert calls == []
+    assert "expected_critical_guard_missing" in result["error"]
+    assert "plugin=runtime-guard" in result["error"]
 
 
 def test_default_sequential_path_warns_repeated_exact_failure_without_blocking_execution():
