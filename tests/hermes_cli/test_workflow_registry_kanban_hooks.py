@@ -64,9 +64,9 @@ class DummyWorkflowPolicy:
         return WorkflowPolicyDecision.allow()
 
 
-def test_fresh_db_installs_generic_workflow_registry_schema(conn):
+def test_fresh_db_installs_generic_task_workflow_discriminator_without_dead_definition_store(conn):
     tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    assert "workflow_definitions" in tables
+    assert "workflow_definitions" not in tables
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
     assert "workflow_type" in cols
 

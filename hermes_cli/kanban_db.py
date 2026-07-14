@@ -1329,15 +1329,6 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
 
-CREATE TABLE IF NOT EXISTS workflow_definitions (
-    workflow_type    TEXT NOT NULL,
-    version          TEXT NOT NULL,
-    definition_json  TEXT NOT NULL,
-    definition_hash  TEXT NOT NULL,
-    installed_at     INTEGER NOT NULL,
-    PRIMARY KEY (workflow_type, version)
-);
-
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee_status ON tasks(assignee, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_status          ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_links_child           ON task_links(child_id);
