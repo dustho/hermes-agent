@@ -163,6 +163,62 @@ def _fire_kanban_lifecycle_hook(event: str, task_id: str, **fields: Any) -> None
         _log.debug("kanban lifecycle hook %s failed: %s", event, exc)
 
 
+def _workflow_task_candidate(
+    *,
+    task_id: str = "<new-task>",
+    title: str,
+    body: Optional[str],
+    assignee: Optional[str],
+    workspace_kind: Optional[str] = None,
+    workspace_path: Optional[str] = None,
+    branch_name: Optional[str] = None,
+    workflow_type: str = "standard",
+    current_step_key: Optional[str] = None,
+) -> dict[str, Any]:
+    return {
+        "id": task_id,
+        "title": title,
+        "body": body,
+        "assignee": assignee,
+        "workspace_kind": workspace_kind,
+        "workspace_path": workspace_path,
+        "branch_name": branch_name,
+        "workflow_type": workflow_type,
+        "current_step_key": current_step_key,
+    }
+
+
+def _workflow_policy_for_task(task: Any):
+    from hermes_cli.workflows.policy import workflow_policy_for_task
+
+    return workflow_policy_for_task(task)
+
+
+def _invoke_workflow_policy_hook(adapter: Any, hook_name: str, **kwargs: Any):
+    from hermes_cli.workflows.policy import invoke_policy_hook
+
+    return invoke_policy_hook(adapter, hook_name, **kwargs)
+
+
+def _apply_workflow_policy_decision(
+    decision: Any,
+    *,
+    operation: str,
+    workflow_type: Optional[str] = None,
+) -> None:
+    from hermes_cli.workflows.policy import apply_policy_decision
+
+    apply_policy_decision(decision, operation=operation, workflow_type=workflow_type)
+
+
+def _workflow_policy_block_payload(exc: Exception) -> dict[str, Any]:
+    return {
+        "code": getattr(exc, "code", "WORKFLOW_POLICY_ERROR"),
+        "message": str(exc),
+        "workflow_type": getattr(exc, "workflow_type", None),
+    }
+
+
 # A running task's claim is valid for 15 minutes by default; after that the
 # next dispatcher tick reclaims it. Workers that outlive this window should
 # call ``heartbeat_claim(task_id)`` periodically. In practice most kanban
@@ -874,6 +930,7 @@ class Task:
     max_runtime_seconds: Optional[int] = None
     last_heartbeat_at: Optional[int] = None
     current_run_id: Optional[int] = None
+    workflow_type: str = "standard"
     workflow_template_id: Optional[str] = None
     current_step_key: Optional[str] = None
     # Force-loaded skills for the worker on this task (passed via
@@ -970,6 +1027,11 @@ class Task:
             ),
             current_run_id=(
                 row["current_run_id"] if "current_run_id" in keys else None
+            ),
+            workflow_type=(
+                row["workflow_type"]
+                if "workflow_type" in keys and row["workflow_type"]
+                else "standard"
             ),
             workflow_template_id=(
                 row["workflow_template_id"] if "workflow_template_id" in keys else None
@@ -1130,6 +1192,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- Pointer into task_runs for the currently-active run (NULL if no
     -- run is in-flight). Denormalised for cheap reads.
     current_run_id       INTEGER,
+    -- Generic workflow discriminator. Standard tasks preserve existing Kanban
+    -- behavior; non-standard values must have a registered policy adapter.
+    workflow_type        TEXT NOT NULL DEFAULT 'standard',
     -- Forward-compat for v2 workflow routing. In v1 the kernel writes
     -- these when the task is opted into a template but otherwise ignores
     -- them; the dispatcher doesn't consult them for routing yet.
@@ -1262,6 +1327,15 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     created_at    INTEGER NOT NULL,
     last_event_id INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS workflow_definitions (
+    workflow_type    TEXT NOT NULL,
+    version          TEXT NOT NULL,
+    definition_json  TEXT NOT NULL,
+    definition_hash  TEXT NOT NULL,
+    installed_at     INTEGER NOT NULL,
+    PRIMARY KEY (workflow_type, version)
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee_status ON tasks(assignee, status);
@@ -1924,6 +1998,13 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         _add_column_if_missing(
             conn, "tasks", "current_run_id", "current_run_id INTEGER"
         )
+    if "workflow_type" not in cols:
+        _add_column_if_missing(
+            conn,
+            "tasks",
+            "workflow_type",
+            "workflow_type TEXT NOT NULL DEFAULT 'standard'",
+        )
     if "workflow_template_id" not in cols:
         _add_column_if_missing(
             conn, "tasks", "workflow_template_id", "workflow_template_id TEXT"
@@ -2000,6 +2081,9 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_workflow_type ON tasks(workflow_type)"
     )
 
     # task_events gained a run_id column; back-fill it as NULL for
@@ -2408,6 +2492,7 @@ def create_task(
     session_id: Optional[str] = None,
     board: Optional[str] = None,
     project_id: Optional[str] = None,
+    workflow_type: str = "standard",
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -2611,6 +2696,26 @@ def create_task(
                     if missing:
                         raise ValueError(f"unknown parent task(s): {', '.join(missing)}")
 
+                candidate = _workflow_task_candidate(
+                    task_id=task_id,
+                    title=title.strip(),
+                    body=body,
+                    assignee=assignee,
+                    workspace_kind=workspace_kind,
+                    workspace_path=workspace_path,
+                    branch_name=branch_name,
+                    workflow_type=workflow_type,
+                    current_step_key=None,
+                )
+                adapter = _workflow_policy_for_task(candidate)
+                if adapter is not None:
+                    decision = _invoke_workflow_policy_hook(
+                        adapter, "before_task_create", conn=conn, task=candidate
+                    )
+                    _apply_workflow_policy_decision(
+                        decision, operation="create", workflow_type=workflow_type
+                    )
+
                 # Project-linked worktree: a fresh worktree dir under the repo
                 # plus a deterministic branch (project slug + task id). Together
                 # these kill the random ``wt/<task-id>`` worker fallback and the
@@ -2635,9 +2740,9 @@ def create_task(
                         id, title, body, assignee, status, priority,
                         created_by, created_at, workspace_kind, workspace_path,
                         branch_name, project_id, tenant, idempotency_key,
-                        max_runtime_seconds,
+                        max_runtime_seconds, workflow_type,
                         skills, max_retries, goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -2655,6 +2760,7 @@ def create_task(
                         tenant,
                         idempotency_key,
                         int(max_runtime_seconds) if max_runtime_seconds is not None else None,
+                        workflow_type or "standard",
                         json.dumps(skills_list) if skills_list is not None else None,
                         int(max_retries) if max_retries is not None else None,
                         1 if goal_mode else 0,
@@ -2662,7 +2768,25 @@ def create_task(
                         session_id,
                     ),
                 )
+                child_for_policy = get_task(conn, task_id)
                 for pid in parents:
+                    parent_for_policy = get_task(conn, pid)
+                    adapter = _workflow_policy_for_task(child_for_policy)
+                    if adapter is None and parent_for_policy is not None:
+                        adapter = _workflow_policy_for_task(parent_for_policy)
+                    if adapter is not None:
+                        decision = _invoke_workflow_policy_hook(
+                            adapter,
+                            "before_task_link",
+                            conn=conn,
+                            parent=parent_for_policy,
+                            child=child_for_policy,
+                        )
+                        _apply_workflow_policy_decision(
+                            decision,
+                            operation="link",
+                            workflow_type=getattr(child_for_policy, "workflow_type", None),
+                        )
                     conn.execute(
                         "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
                         (pid, task_id),
@@ -2679,6 +2803,7 @@ def create_task(
                         "branch_name": branch_name,
                         "skills": list(skills_list) if skills_list else None,
                         "goal_mode": bool(goal_mode) or None,
+                        "workflow_type": workflow_type or "standard",
                     },
                 )
             return task_id
@@ -2821,6 +2946,24 @@ def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
         if _would_cycle(conn, parent_id, child_id):
             raise ValueError(
                 f"linking {parent_id} -> {child_id} would create a cycle"
+            )
+        parent_for_policy = get_task(conn, parent_id)
+        child_for_policy = get_task(conn, child_id)
+        adapter = _workflow_policy_for_task(child_for_policy)
+        if adapter is None and parent_for_policy is not None:
+            adapter = _workflow_policy_for_task(parent_for_policy)
+        if adapter is not None:
+            decision = _invoke_workflow_policy_hook(
+                adapter,
+                "before_task_link",
+                conn=conn,
+                parent=parent_for_policy,
+                child=child_for_policy,
+            )
+            _apply_workflow_policy_decision(
+                decision,
+                operation="link",
+                workflow_type=getattr(child_for_policy, "workflow_type", None),
             )
         conn.execute(
             "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
@@ -3431,6 +3574,31 @@ def claim_task(
                 """,
                 (now, int(stale["current_run_id"])),
             )
+        task_for_policy = get_task(conn, task_id)
+        try:
+            adapter = _workflow_policy_for_task(task_for_policy)
+            if adapter is not None:
+                decision = _invoke_workflow_policy_hook(
+                    adapter, "before_task_claim", conn=conn, task=task_for_policy
+                )
+                _apply_workflow_policy_decision(
+                    decision,
+                    operation="claim",
+                    workflow_type=getattr(task_for_policy, "workflow_type", None),
+                )
+        except Exception as exc:
+            conn.execute(
+                "UPDATE tasks SET status = 'blocked', claim_lock = NULL, claim_expires = NULL "
+                "WHERE id = ? AND status = 'ready'",
+                (task_id,),
+            )
+            _append_event(
+                conn,
+                task_id,
+                "workflow_policy_blocked",
+                _workflow_policy_block_payload(exc),
+            )
+            return None
         cur = conn.execute(
             """
             UPDATE tasks
@@ -4051,6 +4219,22 @@ def complete_task(
         conn, task_id, metadata, summary=summary, result=result,
     )
     with write_txn(conn):
+        task_for_policy = get_task(conn, task_id)
+        adapter = _workflow_policy_for_task(task_for_policy)
+        if adapter is not None:
+            decision = _invoke_workflow_policy_hook(
+                adapter,
+                "before_task_complete",
+                conn=conn,
+                task=task_for_policy,
+                summary=summary,
+                metadata=metadata,
+            )
+            _apply_workflow_policy_decision(
+                decision,
+                operation="complete",
+                workflow_type=getattr(task_for_policy, "workflow_type", None),
+            )
         if expected_run_id is None:
             cur = conn.execute(
                 """
@@ -5075,6 +5259,17 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
                  WHERE id = ? AND ended_at IS NULL
                 """,
                 (now, int(stale["current_run_id"])),
+            )
+        task_for_policy = get_task(conn, task_id)
+        adapter = _workflow_policy_for_task(task_for_policy)
+        if adapter is not None:
+            decision = _invoke_workflow_policy_hook(
+                adapter, "before_task_unblock", conn=conn, task=task_for_policy
+            )
+            _apply_workflow_policy_decision(
+                decision,
+                operation="unblock",
+                workflow_type=getattr(task_for_policy, "workflow_type", None),
             )
         # Re-gate on parent completion before flipping 'blocked' back to
         # 'ready'. Unconditionally setting status='ready' here bypasses the
