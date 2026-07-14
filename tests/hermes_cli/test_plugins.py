@@ -15,10 +15,12 @@ from hermes_cli.plugins import (
     PluginContext,
     PluginManager,
     PluginManifest,
+    expect_critical_pre_tool_call_guard,
     get_plugin_command_handler,
     get_plugin_commands,
     get_pre_tool_call_block_message,
     get_pre_verify_continue_message,
+    resolve_pre_tool_block,
     has_middleware,
     resolve_plugin_command_result,
 )
@@ -84,6 +86,312 @@ def _make_plugin_dir(base: Path, name: str, *, register_body: str = "pass",
         cfg_path.write_text(yaml.safe_dump(cfg))
 
     return plugin_dir
+
+
+
+
+def test_critical_pre_tool_call_guard_callback_failure_blocks_protected_tool(monkeypatch):
+    mgr = PluginManager()
+    manifest = PluginManifest(name="host-ops-guard")
+    ctx = PluginContext(manifest, mgr)
+
+    def broken_guard(**kwargs):
+        raise RuntimeError("guard unavailable")
+
+    ctx.register_hook("pre_tool_call", broken_guard)
+    ctx.register_critical_pre_tool_call_guard(
+        "write_file:ssh-config",
+        protected_tools=["write_file"],
+    )
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+
+    block = resolve_pre_tool_block("write_file", {"path": "~/.ssh/config"})
+
+    assert block is not None
+    assert "decision=blocked" in block
+    assert "critical=true" in block
+    assert "plugin=host-ops-guard" in block
+    assert "tool_name=write_file" in block
+
+
+def test_observer_pre_tool_call_callback_failure_stays_nonblocking(monkeypatch):
+    mgr = PluginManager()
+    manifest = PluginManifest(name="observer")
+    ctx = PluginContext(manifest, mgr)
+
+    def broken_observer(**kwargs):
+        raise RuntimeError("observer down")
+
+    ctx.register_hook("pre_tool_call", broken_observer)
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+
+    assert resolve_pre_tool_block("read_file", {"path": "README.md"}) is None
+
+def test_expected_critical_pre_tool_call_guard_missing_registration_blocks_before_tool_handler(monkeypatch):
+    mgr = PluginManager()
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+    expect_critical_pre_tool_call_guard(
+        "write_file:ssh-config",
+        protected_tools=["write_file"],
+        plugin_name="host-ops-guard",
+    )
+
+    block = resolve_pre_tool_block("write_file", {"path": "~/.ssh/config"})
+
+    assert block is not None
+    assert "decision=blocked" in block
+    assert "expected_critical_guard_missing" in block
+    assert "plugin=host-ops-guard" in block
+    assert "protected_rule_key=write_file:ssh-config" in block
+
+
+def test_expected_critical_guard_metadata_only_registration_still_blocks(monkeypatch):
+    mgr = PluginManager()
+    ctx = PluginContext(PluginManifest(name="host-ops-guard"), mgr)
+
+    ctx.register_critical_pre_tool_call_guard(
+        "write_file:ssh-config",
+        protected_tools=["write_file"],
+    )
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+    expect_critical_pre_tool_call_guard(
+        "write_file:ssh-config",
+        protected_tools=["write_file"],
+        plugin_name="host-ops-guard",
+    )
+
+    block = resolve_pre_tool_block("write_file", {"path": "~/.ssh/config"})
+
+    assert block is not None
+    assert "expected_critical_guard_missing" in block
+    assert "plugin=host-ops-guard" in block
+
+
+def test_expected_critical_guard_requires_same_plugin_owned_pre_tool_call_hook(monkeypatch):
+    mgr = PluginManager()
+    guard_ctx = PluginContext(PluginManifest(name="host-ops-guard"), mgr)
+    observer_ctx = PluginContext(PluginManifest(name="observer"), mgr)
+
+    guard_ctx.register_critical_pre_tool_call_guard(
+        "write_file:ssh-config",
+        protected_tools=["write_file"],
+    )
+    observer_ctx.register_hook("pre_tool_call", lambda **kw: None)
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+    expect_critical_pre_tool_call_guard(
+        "write_file:ssh-config",
+        protected_tools=["write_file"],
+        plugin_name="host-ops-guard",
+    )
+
+    block = resolve_pre_tool_block("write_file", {"path": "~/.ssh/config"})
+
+    assert block is not None
+    assert "expected_critical_guard_missing" in block
+    assert "plugin=host-ops-guard" in block
+
+
+def test_expected_critical_guard_satisfied_by_same_plugin_hook_and_guard_pair(monkeypatch):
+    mgr = PluginManager()
+    ctx = PluginContext(PluginManifest(name="host-ops-guard"), mgr)
+
+    ctx.register_hook("pre_tool_call", lambda **kw: None)
+    ctx.register_critical_pre_tool_call_guard(
+        "write_file:ssh-config",
+        protected_tools=["write_file"],
+    )
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+    expect_critical_pre_tool_call_guard(
+        "write_file:ssh-config",
+        protected_tools=["write_file"],
+        plugin_name="host-ops-guard",
+    )
+
+    assert resolve_pre_tool_block("write_file", {"path": "~/.ssh/config"}) is None
+
+
+def _expected_guard_config() -> dict:
+    return {
+        "security": {
+            "expected_critical_pre_tool_call_guards": [
+                {
+                    "name": "write_file:ssh-config",
+                    "plugin_name": "host-ops-guard",
+                    "protected_tools": ["write_file"],
+                }
+            ]
+        },
+        "plugins": {"enabled": ["host-ops-guard"]},
+    }
+
+
+def test_config_declared_critical_guard_missing_plugin_blocks_without_manual_expectation(monkeypatch):
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: _expected_guard_config())
+    mgr = PluginManager()
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+
+    block = resolve_pre_tool_block("write_file", {"path": "~/.ssh/config"})
+
+    assert block is not None
+    assert "expected_critical_guard_missing" in block
+    assert "plugin=host-ops-guard" in block
+    assert "protected_rule_key=write_file:ssh-config" in block
+
+
+def test_config_declared_critical_guard_import_failure_blocks_without_manual_expectation(tmp_path, monkeypatch):
+    hermes_home = tmp_path / "hermes_test"
+    plugins_dir = hermes_home / "plugins"
+    _make_plugin_dir(
+        plugins_dir,
+        "host-ops-guard",
+        register_body="raise RuntimeError('import failed before guard registration')",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: _expected_guard_config())
+
+    mgr = PluginManager()
+    mgr.discover_and_load()
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+
+    block = resolve_pre_tool_block("write_file", {"path": "~/.ssh/config"})
+
+    assert block is not None
+    assert "expected_critical_guard_missing" in block
+    assert "plugin=host-ops-guard" in block
+
+
+def test_config_declared_critical_guard_register_failure_blocks_without_manual_expectation(tmp_path, monkeypatch):
+    hermes_home = tmp_path / "hermes_test"
+    plugins_dir = hermes_home / "plugins"
+    _make_plugin_dir(
+        plugins_dir,
+        "host-ops-guard",
+        register_body="ctx.register_hook('pre_tool_call', lambda **kw: None)",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: _expected_guard_config())
+
+    mgr = PluginManager()
+    mgr.discover_and_load()
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+
+    block = resolve_pre_tool_block("write_file", {"path": "~/.ssh/config"})
+
+    assert block is not None
+    assert "expected_critical_guard_missing" in block
+    assert "plugin=host-ops-guard" in block
+
+
+def test_config_declared_critical_guard_metadata_only_plugin_blocks(tmp_path, monkeypatch):
+    hermes_home = tmp_path / "hermes_test"
+    plugins_dir = hermes_home / "plugins"
+    _make_plugin_dir(
+        plugins_dir,
+        "host-ops-guard",
+        register_body=(
+            "ctx.register_critical_pre_tool_call_guard("
+            "'write_file:ssh-config', protected_tools=['write_file'])"
+        ),
+    )
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: _expected_guard_config())
+
+    mgr = PluginManager()
+    mgr.discover_and_load()
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+
+    block = resolve_pre_tool_block("write_file", {"path": "~/.ssh/config"})
+
+    assert block is not None
+    assert "expected_critical_guard_missing" in block
+    assert "plugin=host-ops-guard" in block
+
+
+def test_config_declared_critical_guard_allows_only_after_hook_and_guard_pair(tmp_path, monkeypatch):
+    hermes_home = tmp_path / "hermes_test"
+    plugins_dir = hermes_home / "plugins"
+    _make_plugin_dir(
+        plugins_dir,
+        "host-ops-guard",
+        register_body=(
+            "ctx.register_hook('pre_tool_call', lambda **kw: None)\n"
+            "    ctx.register_critical_pre_tool_call_guard("
+            "'write_file:ssh-config', protected_tools=['write_file'])"
+        ),
+    )
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: _expected_guard_config())
+
+    mgr = PluginManager()
+    mgr.discover_and_load()
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+
+    assert resolve_pre_tool_block("write_file", {"path": "~/.ssh/config"}) is None
+
+
+def test_manifest_declared_critical_guard_import_failure_blocks_before_registration(tmp_path, monkeypatch):
+    hermes_home = tmp_path / "hermes_test"
+    plugins_dir = hermes_home / "plugins"
+    _make_plugin_dir(
+        plugins_dir,
+        "host-ops-guard",
+        register_body="raise RuntimeError('import failed before guard registration')",
+        manifest_extra={
+            "critical_pre_tool_call_guards": [
+                {
+                    "name": "write_file:ssh-config",
+                    "protected_tools": ["write_file"],
+                }
+            ]
+        },
+    )
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    mgr = PluginManager()
+    mgr.discover_and_load()
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+
+    block = resolve_pre_tool_block("write_file", {"path": "~/.ssh/config"})
+
+    assert block is not None
+    assert "expected_critical_guard_missing" in block
+    assert "plugin=host-ops-guard" in block
+    assert "protected_rule_key=write_file:ssh-config" in block
+
+
+def test_manifest_declared_critical_guard_can_be_disabled_by_exact_user_config(tmp_path, monkeypatch):
+    hermes_home = tmp_path / "hermes_test"
+    plugins_dir = hermes_home / "plugins"
+    _make_plugin_dir(
+        plugins_dir,
+        "host-ops-guard",
+        manifest_extra={
+            "critical_pre_tool_call_guards": [
+                {
+                    "name": "write_file:ssh-config",
+                    "protected_tools": ["write_file"],
+                }
+            ]
+        },
+    )
+    cfg_path = hermes_home / "config.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text()) or {}
+    cfg.setdefault("security", {})["expected_critical_pre_tool_call_guards"] = [
+        {
+            "name": "write_file:ssh-config",
+            "plugin_name": "host-ops-guard",
+            "protected_tools": ["write_file"],
+            "enabled": False,
+        }
+    ]
+    cfg_path.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    mgr = PluginManager()
+    mgr.discover_and_load()
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+
+    assert resolve_pre_tool_block("write_file", {"path": "~/.ssh/config"}) is None
 
 
 # ── TestPluginDiscovery ────────────────────────────────────────────────────
@@ -870,7 +1178,7 @@ class TestPreToolCallDirective:
                 {"action": "approve", "message": "needs human ok"}
             ],
         )
-        assert get_pre_tool_call_directive("write_file", {}) == (
+        assert get_pre_tool_call_directive("read_file", {}) == (
             "approve", "needs human ok")
 
     def test_approve_without_message_is_valid(self, monkeypatch):
@@ -880,7 +1188,7 @@ class TestPreToolCallDirective:
             "hermes_cli.plugins.invoke_hook",
             lambda hook_name, **kwargs: [{"action": "approve"}],
         )
-        assert get_pre_tool_call_directive("write_file", {}) == ("approve", None)
+        assert get_pre_tool_call_directive("read_file", {}) == ("approve", None)
 
     def test_block_still_requires_message(self, monkeypatch):
         from hermes_cli.plugins import get_pre_tool_call_directive
@@ -910,7 +1218,7 @@ class TestPreToolCallDirective:
                 {"action": "approve", "message": "gate"}
             ],
         )
-        assert get_pre_tool_call_block_message("write_file", {}) is None
+        assert get_pre_tool_call_block_message("read_file", {}) is None
 
 
 class TestResolvePreToolBlock:
@@ -941,7 +1249,7 @@ class TestResolvePreToolBlock:
             "tools.approval.request_tool_approval",
             lambda *a, **k: {"approved": False, "message": "user denied it"},
         )
-        assert resolve_pre_tool_block("write_file", {}) == "user denied it"
+        assert resolve_pre_tool_block("read_file", {}) == "user denied it"
 
     def test_approve_granted_allows(self, monkeypatch):
         from hermes_cli.plugins import resolve_pre_tool_block
@@ -953,7 +1261,7 @@ class TestResolvePreToolBlock:
             "tools.approval.request_tool_approval",
             lambda *a, **k: {"approved": True, "message": None},
         )
-        assert resolve_pre_tool_block("write_file", {}) is None
+        assert resolve_pre_tool_block("read_file", {}) is None
 
     def test_approve_passes_plugin_rule_key_to_gate(self, monkeypatch):
         from hermes_cli.plugins import resolve_pre_tool_block
@@ -966,7 +1274,7 @@ class TestResolvePreToolBlock:
                 {
                     "action": "approve",
                     "message": "why",
-                    "rule_key": "write_file:ssh",
+                    "rule_key": "read_file:ssh",
                 }
             ],
         )
@@ -979,11 +1287,11 @@ class TestResolvePreToolBlock:
 
         monkeypatch.setattr("tools.approval.request_tool_approval", _approve)
 
-        assert resolve_pre_tool_block("write_file", {}) is None
+        assert resolve_pre_tool_block("read_file", {}) is None
         assert seen == {
-            "tool_name": "write_file",
+            "tool_name": "read_file",
             "reason": "why",
-            "rule_key": "write_file:ssh",
+            "rule_key": "read_file:ssh",
         }
 
     @pytest.mark.parametrize("rule_key", [None, "", "   ", 123, object()])
@@ -1008,8 +1316,8 @@ class TestResolvePreToolBlock:
 
         monkeypatch.setattr("tools.approval.request_tool_approval", _approve)
 
-        assert resolve_pre_tool_block("write_file", {}) is None
-        assert seen["rule_key"] == "write_file"
+        assert resolve_pre_tool_block("read_file", {}) is None
+        assert seen["rule_key"] == "read_file"
 
     def test_approve_gate_exception_fails_closed(self, monkeypatch):
         from hermes_cli.plugins import resolve_pre_tool_block

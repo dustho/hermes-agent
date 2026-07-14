@@ -312,6 +312,10 @@ class PluginManifest:
     # category plugin at ``plugins/image_gen/openai/`` the key is
     # ``image_gen/openai``. When empty, falls back to ``name``.
     key: str = ""
+    # Production-owned critical guard declarations loaded from plugin.yaml
+    # before importing the plugin module. Shape mirrors
+    # security.expected_critical_pre_tool_call_guards config entries.
+    critical_pre_tool_call_guards: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -330,6 +334,54 @@ class LoadedPlugin:
     # imported) loader. The module loads on first real use via the
     # platform_registry; see PluginManager._register_deferred_platform.
     deferred: bool = False
+
+
+@dataclass(frozen=True)
+class CriticalPreToolCallGuard:
+    """Fail-closed metadata for security-enforcing ``pre_tool_call`` guards.
+
+    Observer hooks stay best-effort. A plugin that protects host/profile/SSH or
+    other sensitive tool calls can register one of these guards so callback
+    failure is treated as a block for matching tools rather than as a warning.
+    """
+
+    plugin_name: str
+    name: str
+    protected_tools: frozenset[str]
+    protected_tool_predicate: Optional[Callable[[str, Dict[str, Any]], bool]] = None
+    failure_policy: str = "block_sensitive_tool_call"
+
+    def matches(self, tool_name: str, args: Optional[Dict[str, Any]]) -> bool:
+        if tool_name in self.protected_tools:
+            return True
+        if self.protected_tool_predicate is None:
+            return False
+        try:
+            return bool(self.protected_tool_predicate(tool_name, args if isinstance(args, dict) else {}))
+        except Exception:
+            # A broken predicate is part of the security guard. Fail closed for
+            # this guard rather than assuming the sensitive call is safe.
+            return True
+
+
+@dataclass(frozen=True)
+class ExpectedCriticalPreToolCallGuard:
+    """Host-declared expectation that a critical guard must be registered."""
+
+    plugin_name: Optional[str]
+    name: str
+    protected_tools: frozenset[str]
+    protected_tool_predicate: Optional[Callable[[str, Dict[str, Any]], bool]] = None
+
+    def matches(self, tool_name: str, args: Optional[Dict[str, Any]]) -> bool:
+        if tool_name in self.protected_tools:
+            return True
+        if self.protected_tool_predicate is None:
+            return False
+        try:
+            return bool(self.protected_tool_predicate(tool_name, args if isinstance(args, dict) else {}))
+        except Exception:
+            return True
 
 
 # ---------------------------------------------------------------------------
@@ -1170,7 +1222,41 @@ class PluginContext:
                 ", ".join(sorted(VALID_HOOKS)),
             )
         self._manager._hooks.setdefault(hook_name, []).append(callback)
+        self._manager._hook_owners[id(callback)] = self.manifest.name
         logger.debug("Plugin %s registered hook: %s", self.manifest.name, hook_name)
+
+    def register_critical_pre_tool_call_guard(
+        self,
+        name: str,
+        *,
+        protected_tools: Optional[List[str]] = None,
+        protected_tool_predicate: Optional[Callable[[str, Dict[str, Any]], bool]] = None,
+        failure_policy: str = "block_sensitive_tool_call",
+    ) -> None:
+        """Declare a security-enforcing ``pre_tool_call`` guard.
+
+        The matching ``pre_tool_call`` callback still decides approve/block in
+        normal operation. This metadata only changes failure handling: if any
+        callback owned by this plugin raises while a protected tool is being
+        resolved, Hermes blocks the tool call instead of continuing.
+        """
+        clean = str(name or "").strip()
+        if not clean:
+            raise ValueError("critical pre_tool_call guard name is required")
+        if failure_policy != "block_sensitive_tool_call":
+            raise ValueError("unsupported critical pre_tool_call failure_policy")
+        tools = frozenset(str(t).strip() for t in (protected_tools or []) if str(t).strip())
+        if not tools and protected_tool_predicate is None:
+            raise ValueError("critical pre_tool_call guard needs protected_tools or protected_tool_predicate")
+        guard = CriticalPreToolCallGuard(
+            plugin_name=self.manifest.name,
+            name=clean,
+            protected_tools=tools,
+            protected_tool_predicate=protected_tool_predicate,
+            failure_policy=failure_policy,
+        )
+        self._manager._critical_pre_tool_call_guards.append(guard)
+        logger.debug("Plugin %s registered critical pre_tool_call guard: %s", self.manifest.name, clean)
 
     # -- middleware registration -------------------------------------------
 
@@ -1251,6 +1337,13 @@ class PluginManager:
     def __init__(self) -> None:
         self._plugins: Dict[str, LoadedPlugin] = {}
         self._hooks: Dict[str, List[Callable]] = {}
+        self._hook_owners: Dict[int, str] = {}
+        self._critical_pre_tool_call_guards: List[CriticalPreToolCallGuard] = []
+        self._expected_critical_pre_tool_call_guards: List[ExpectedCriticalPreToolCallGuard] = []
+        self._expected_critical_guard_config_error: Optional[str] = None
+        self._expected_critical_guard_seen_keys: set[tuple[Optional[str], str, frozenset[str]]] = set()
+        self._expected_critical_guard_disabled_keys: set[tuple[Optional[str], str, frozenset[str]]] = set()
+        self._load_expected_critical_pre_tool_call_guards_from_config()
         self._middleware: Dict[str, List[Callable]] = {}
         self._plugin_tool_names: Set[str] = set()
         self._plugin_platform_names: Set[str] = set()
@@ -1272,6 +1365,135 @@ class PluginManager:
         # function with the slack_bolt signature ``(ack, body, action)``.
         self._slack_action_handlers: List[tuple] = []
 
+    def _load_expected_critical_pre_tool_call_guards_from_config(self) -> None:
+        """Load host-declared critical pre_tool_call guard expectations.
+
+        This is intentionally owned by core configuration and runs before any
+        plugin module is imported. A critical security plugin can therefore be
+        missing, fail import, or fail to register its guard without converting a
+        protected tool call into an implicit allow.
+        """
+        try:
+            from hermes_cli.config import load_config
+
+            config = load_config() or {}
+        except Exception as exc:
+            self._expected_critical_guard_config_error = f"{exc.__class__.__name__}: {exc}"
+            logger.warning(
+                "Expected critical guard config failed closed: %s",
+                exc,
+                exc_info=True,
+            )
+            return
+        self._expected_critical_guard_config_error = None
+        entries = cfg_get(
+            config,
+            "security",
+            "expected_critical_pre_tool_call_guards",
+            default=[],
+        )
+        if not isinstance(entries, list):
+            return
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                logger.warning("Ignoring expected critical guard without name")
+                continue
+            tools_value = entry.get("protected_tools") or []
+            if isinstance(tools_value, str):
+                tools_iter = [tools_value]
+            elif isinstance(tools_value, list):
+                tools_iter = tools_value
+            else:
+                tools_iter = []
+            tools = frozenset(str(t).strip() for t in tools_iter if str(t).strip())
+            if not tools:
+                logger.warning(
+                    "Ignoring expected critical guard %r without protected_tools",
+                    name,
+                )
+                continue
+            plugin_value = entry.get("plugin_name")
+            plugin_name = str(plugin_value).strip() if plugin_value else None
+            key = (plugin_name, name, tools)
+            if entry.get("enabled", True) is False:
+                self._expected_critical_guard_disabled_keys.add(key)
+                continue
+            self._add_expected_critical_pre_tool_call_guard(
+                plugin_name=plugin_name,
+                name=name,
+                protected_tools=tools,
+            )
+
+    def _add_expected_critical_pre_tool_call_guard(
+        self,
+        *,
+        plugin_name: Optional[str],
+        name: str,
+        protected_tools: frozenset[str],
+    ) -> None:
+        key = (plugin_name, name, protected_tools)
+        if key in self._expected_critical_guard_seen_keys:
+            return
+        self._expected_critical_guard_seen_keys.add(key)
+        self._expected_critical_pre_tool_call_guards.append(
+            ExpectedCriticalPreToolCallGuard(
+                plugin_name=plugin_name,
+                name=name,
+                protected_tools=protected_tools,
+            )
+        )
+
+    def _load_expected_critical_pre_tool_call_guards_from_manifest(
+        self,
+        manifest: PluginManifest,
+    ) -> None:
+        """Register critical guard expectations declared in plugin.yaml.
+
+        This runs after manifest parsing but before module import, so a
+        production-declared critical guard cannot fail open if the plugin module
+        is missing, crashes during import, or forgets to register its callback.
+        User config may supplement declarations or disable an exact manifest
+        declaration with ``enabled: false``.
+        """
+        for entry in manifest.critical_pre_tool_call_guards:
+            if not isinstance(entry, dict) or entry.get("enabled", True) is False:
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                logger.warning(
+                    "Ignoring plugin %s critical guard without name",
+                    manifest.key or manifest.name,
+                )
+                continue
+            tools_value = entry.get("protected_tools") or []
+            if isinstance(tools_value, str):
+                tools_iter = [tools_value]
+            elif isinstance(tools_value, list):
+                tools_iter = tools_value
+            else:
+                tools_iter = []
+            tools = frozenset(str(t).strip() for t in tools_iter if str(t).strip())
+            if not tools:
+                logger.warning(
+                    "Ignoring plugin %s critical guard %r without protected_tools",
+                    manifest.key or manifest.name,
+                    name,
+                )
+                continue
+            plugin_value = entry.get("plugin_name")
+            plugin_name = str(plugin_value).strip() if plugin_value else manifest.name
+            key = (plugin_name, name, tools)
+            if key in self._expected_critical_guard_disabled_keys:
+                continue
+            self._add_expected_critical_pre_tool_call_guard(
+                plugin_name=plugin_name,
+                name=name,
+                protected_tools=tools,
+            )
+
     # -----------------------------------------------------------------------
     # Public
     # -----------------------------------------------------------------------
@@ -1292,6 +1514,12 @@ class PluginManager:
         if force:
             self._plugins.clear()
             self._hooks.clear()
+            self._hook_owners.clear()
+            self._critical_pre_tool_call_guards.clear()
+            self._expected_critical_pre_tool_call_guards.clear()
+            self._expected_critical_guard_seen_keys.clear()
+            self._expected_critical_guard_disabled_keys.clear()
+            self._load_expected_critical_pre_tool_call_guards_from_config()
             self._middleware.clear()
             self._plugin_tool_names.clear()
             self._plugin_platform_names.clear()
@@ -1382,6 +1610,8 @@ class PluginManager:
         winners: Dict[str, PluginManifest] = {}
         for manifest in manifests:
             winners[manifest.key or manifest.name] = manifest
+        for manifest in winners.values():
+            self._load_expected_critical_pre_tool_call_guards_from_manifest(manifest)
         for manifest in winners.values():
             lookup_key = manifest.key or manifest.name
 
@@ -1644,6 +1874,11 @@ class PluginManager:
                 path=str(plugin_dir),
                 kind=kind,
                 key=key,
+                critical_pre_tool_call_guards=(
+                    data.get("critical_pre_tool_call_guards")
+                    if isinstance(data.get("critical_pre_tool_call_guards"), list)
+                    else []
+                ),
             )
         except Exception as exc:
             logger.warning(
@@ -2076,6 +2311,165 @@ def has_hook(hook_name: str) -> bool:
     return get_plugin_manager().has_hook(hook_name)
 
 
+def _critical_pre_tool_call_block_message(
+    *,
+    manager: PluginManager,
+    plugin_name: str,
+    hook_name: str,
+    failure_class: str,
+    tool_name: str,
+    args: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    for guard in getattr(manager, "_critical_pre_tool_call_guards", []):
+        if guard.plugin_name != plugin_name:
+            continue
+        if not guard.matches(tool_name, args):
+            continue
+        return (
+            "BLOCKED: critical pre_tool_call guard failed "
+            f"(plugin={plugin_name}, hook={hook_name}, critical=true, "
+            f"failure_class={failure_class}, tool_name={tool_name}, "
+            f"protected_rule_key={guard.name}, decision=blocked)"
+        )
+    return None
+
+
+def expect_critical_pre_tool_call_guard(
+    name: str,
+    *,
+    protected_tools: Optional[List[str]] = None,
+    protected_tool_predicate: Optional[Callable[[str, Dict[str, Any]], bool]] = None,
+    plugin_name: Optional[str] = None,
+) -> None:
+    """Declare that a protected tool/rule must have a registered critical guard.
+
+    This host-side expectation catches plugin missing/import/register failures
+    before the tool handler runs. A matching registered critical guard clears the
+    expectation; otherwise matching tool calls fail closed.
+    """
+    clean = str(name or "").strip()
+    if not clean:
+        raise ValueError("expected critical pre_tool_call guard name is required")
+    tools = frozenset(str(t).strip() for t in (protected_tools or []) if str(t).strip())
+    if not tools and protected_tool_predicate is None:
+        raise ValueError("expected critical pre_tool_call guard needs protected_tools or protected_tool_predicate")
+    get_plugin_manager()._expected_critical_pre_tool_call_guards.append(
+        ExpectedCriticalPreToolCallGuard(
+            plugin_name=str(plugin_name).strip() if plugin_name else None,
+            name=clean,
+            protected_tools=tools,
+            protected_tool_predicate=protected_tool_predicate,
+        )
+    )
+
+
+def _expected_critical_guard_missing_block_message(
+    *,
+    manager: PluginManager,
+    tool_name: str,
+    args: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    config_error = getattr(manager, "_expected_critical_guard_config_error", None)
+    if config_error and _tool_requires_config_load_fail_closed(tool_name, args):
+        return (
+            "BLOCKED: expected critical pre_tool_call guard config unavailable "
+            f"(failure_class=expected_critical_guard_config_load_failed, "
+            f"tool_name={tool_name}, error={config_error}, "
+            "critical=true, decision=blocked)"
+        )
+    registered = getattr(manager, "_critical_pre_tool_call_guards", [])
+    for expected in getattr(manager, "_expected_critical_pre_tool_call_guards", []):
+        if not expected.matches(tool_name, args):
+            continue
+        satisfied = any(
+            guard.name == expected.name
+            and (expected.plugin_name is None or guard.plugin_name == expected.plugin_name)
+            and guard.matches(tool_name, args)
+            and _plugin_owns_pre_tool_call_callback(manager, guard.plugin_name)
+            for guard in registered
+        )
+        if satisfied:
+            continue
+        plugin = expected.plugin_name or "<any>"
+        return (
+            "BLOCKED: expected critical pre_tool_call guard missing "
+            f"(failure_class=expected_critical_guard_missing, plugin={plugin}, "
+            f"tool_name={tool_name}, protected_rule_key={expected.name}, "
+            "critical=true, decision=blocked)"
+        )
+    return None
+
+
+def _plugin_owns_pre_tool_call_callback(manager: PluginManager, plugin_name: str) -> bool:
+    """Return True only when *plugin_name* owns a real pre_tool_call callback.
+
+    Critical guard expectations are host/manifest declarations. They are not
+    satisfied by metadata alone: the same plugin must also have registered at
+    least one ``pre_tool_call`` callback, so missing hook registration cannot
+    convert a protected tool into an implicit allow.
+    """
+    callbacks = getattr(manager, "_hooks", {}).get("pre_tool_call", [])
+    owners = getattr(manager, "_hook_owners", {})
+    return any(owners.get(id(callback)) == plugin_name for callback in callbacks)
+
+
+def _tool_requires_config_load_fail_closed(
+    tool_name: str,
+    args: Optional[Dict[str, Any]],
+) -> bool:
+    """Return True for mutation tools that must not proceed when guard config is unreadable."""
+    name = str(tool_name or "").strip()
+    if name in {"write_file", "patch", "terminal", "computer_use", "browser_click", "browser_type"}:
+        return True
+    path = ""
+    if isinstance(args, dict):
+        path = str(args.get("path") or args.get("file_path") or "")
+    return path.startswith("~/.ssh/") or "/.ssh/" in path
+
+
+def _invoke_pre_tool_call_hooks(**kwargs: Any) -> List[Any]:
+    """Invoke pre_tool_call with critical security guard fail-closed behavior."""
+    manager = get_plugin_manager()
+    callbacks = manager._hooks.get("pre_tool_call", [])
+    if not callbacks:
+        return invoke_hook("pre_tool_call", **kwargs)
+    results: List[Any] = []
+    tool_name = str(kwargs.get("tool_name") or "")
+    args = kwargs.get("args") if isinstance(kwargs.get("args"), dict) else {}
+    for cb in callbacks:
+        plugin_name = manager._hook_owners.get(id(cb), getattr(cb, "__module__", "unknown"))
+        try:
+            ret = cb(**kwargs)
+            if ret is not None:
+                results.append(ret)
+        except Exception as exc:
+            critical_block = _critical_pre_tool_call_block_message(
+                manager=manager,
+                plugin_name=plugin_name,
+                hook_name="pre_tool_call",
+                failure_class=exc.__class__.__name__,
+                tool_name=tool_name,
+                args=args,
+            )
+            if critical_block is not None:
+                logger.warning(
+                    "Critical pre_tool_call guard '%s' from plugin '%s' failed closed for tool %s: %s",
+                    getattr(cb, "__name__", repr(cb)),
+                    plugin_name,
+                    tool_name,
+                    exc,
+                )
+                results.append({"action": "block", "message": critical_block})
+                continue
+            logger.warning(
+                "Hook '%s' callback %s raised: %s",
+                "pre_tool_call",
+                getattr(cb, "__name__", repr(cb)),
+                exc,
+            )
+    return results
+
+
 _thread_tool_whitelist = threading.local()
 
 
@@ -2142,8 +2536,16 @@ def _get_pre_tool_call_directive_details(
             message=fmt.format(tool_name=tool_name),
         )
 
-    hook_results = invoke_hook(
-        "pre_tool_call",
+    manager = get_plugin_manager()
+    expected_missing = _expected_critical_guard_missing_block_message(
+        manager=manager,
+        tool_name=tool_name,
+        args=args if isinstance(args, dict) else {},
+    )
+    if expected_missing:
+        return _PreToolCallDirective(action="block", message=expected_missing)
+
+    hook_results = _invoke_pre_tool_call_hooks(
         tool_name=tool_name,
         args=args if isinstance(args, dict) else {},
         task_id=task_id,

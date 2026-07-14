@@ -1193,7 +1193,8 @@ def handle_function_call(
                     middleware_trace=list(_tool_middleware_trace),
                 )
             except Exception as _hook_err:
-                logger.debug("pre_tool_call hook error: %s", _hook_err)
+                logger.warning("pre_tool_call guard resolution failed closed for %s: %s", function_name, _hook_err)
+                block_message = f"BLOCKED: pre_tool_call guard resolution failed for {function_name}"
 
             if block_message is not None:
                 result = json.dumps({"error": block_message}, ensure_ascii=False)

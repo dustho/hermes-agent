@@ -353,3 +353,25 @@ def test_guardrail_halt_emits_final_response_through_stream_delta_callback():
     assert halt_text in text_deltas, (
         f"halt message was never streamed; callback only saw {deltas!r}"
     )
+
+
+def test_handle_function_call_blocks_when_pre_tool_guard_resolution_raises(monkeypatch):
+    from model_tools import handle_function_call
+
+    dispatched = []
+
+    def fake_dispatch(name, args, **kwargs):
+        dispatched.append((name, args))
+        return json.dumps({"ok": True})
+
+    monkeypatch.setattr("hermes_cli.plugins.resolve_pre_tool_block", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr("model_tools.registry.dispatch", fake_dispatch)
+
+    result = handle_function_call(
+        function_name="terminal",
+        function_args={"command": "printf ok"},
+        task_id="task-1",
+    )
+
+    assert dispatched == []
+    assert "pre_tool_call guard resolution failed" in json.loads(result)["error"]

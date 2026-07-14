@@ -2642,6 +2642,13 @@ DEFAULT_CONFIG = {
         # for restricted networks, audited environments, or air-gapped
         # systems where any runtime install is unacceptable.
         "allow_lazy_installs": True,
+        # Production-owned declarations for plugin-enforced critical
+        # pre_tool_call guards. These are parsed before plugin import so a
+        # missing, import-failed, or register-failed critical plugin cannot
+        # silently leave protected tools unguarded. Plugin-local calls to
+        # ctx.register_critical_pre_tool_call_guard still record the runtime
+        # implementation; this list records the host expectation.
+        "expected_critical_pre_tool_call_guards": [],
     },
 
     "cron": {
