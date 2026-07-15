@@ -222,7 +222,7 @@ class GatewayKanbanWatchersMixin:
 
         # "status" covers dashboard drag-drop and `_set_status_direct()`
         # writes — surface those transitions to subscribers too.
-        TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked")
+        TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected")
         # Subscriptions are removed only when the task reaches a truly final
         # status (done / archived). We used to also unsub on any terminal
         # event kind (gave_up / crashed / timed_out / blocked), but that
@@ -436,6 +436,18 @@ class GatewayKanbanWatchersMixin:
                                 f"✖ {board_tag}{tag}Kanban {sub['task_id']} gave up "
                                 f"after repeated spawn failures{err}"
                             )
+                        elif kind == "block_loop_detected":
+                            # The circuit breaker parked the task in triage —
+                            # the single most human-needed signal a task emits.
+                            payload = getattr(ev, "payload", None) or {}
+                            reason = _clip_text(payload.get("reason"), 400) or "No reason recorded."
+                            recurrences = payload.get("recurrences")
+                            msg = "\n".join([
+                                f"🚨 {board_tag}{tag}Kanban task parked in TRIAGE — {title}",
+                                f"• Task: `{sub['task_id']}`",
+                                f"• Repeated block loop (x{recurrences}) — human intervention required",
+                                f"• Reason: {reason}",
+                            ])
                         elif kind == "crashed":
                             msg = (
                                 f"✖ {board_tag}{tag}Kanban {sub['task_id']} worker crashed "
@@ -553,7 +565,7 @@ class GatewayKanbanWatchersMixin:
                         # same state. See the longer comment on TERMINAL_KINDS
                         # above for the failure mode this prevents.
                         task_terminal = task and task.status in {"done", "archived"}
-                        _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked")
+                        _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "block_loop_detected")
                         _wake_kinds = {ev.kind for ev in d["events"] if ev.kind in _WAKE_KINDS}
                         if _wake_kinds:
                             try:
