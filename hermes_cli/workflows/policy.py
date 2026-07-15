@@ -5,10 +5,34 @@ from typing import Any
 from .models import STANDARD_WORKFLOW_TYPE, WorkflowPolicyDecision, WorkflowPolicyError
 
 _POLICIES: dict[str, Any] = {}
+_PLUGIN_DISCOVERY_RAN = False
 
 
 def _normalize_workflow_type(workflow_type: str | None) -> str:
     return str(workflow_type or STANDARD_WORKFLOW_TYPE).strip() or STANDARD_WORKFLOW_TYPE
+
+
+def _ensure_plugin_adapters_loaded() -> None:
+    """Run plugin discovery once so enabled plugins can self-register adapters.
+
+    Registration happens in ``register(ctx)`` when the plugin loader imports a
+    plugin, but one-shot processes (a bare ``kanban`` CLI invocation, scripts)
+    may resolve a workflow policy before anything has triggered discovery.
+    Without this lazy hook they would fail closed with UNREGISTERED_WORKFLOW
+    even though the plugin is installed and enabled.
+    """
+    global _PLUGIN_DISCOVERY_RAN
+    if _PLUGIN_DISCOVERY_RAN:
+        return
+    _PLUGIN_DISCOVERY_RAN = True
+    try:
+        from hermes_cli.plugins import discover_plugins
+
+        discover_plugins()
+    except Exception:
+        # Discovery problems surface through the loader's own logging; the
+        # lookup below still fails closed if nothing registered.
+        pass
 
 
 def register_workflow_policy(adapter: Any) -> None:
@@ -31,6 +55,9 @@ def workflow_policy_for_type(workflow_type: str | None) -> Any | None:
     if workflow_type == STANDARD_WORKFLOW_TYPE:
         return None
     adapter = _POLICIES.get(workflow_type)
+    if adapter is None:
+        _ensure_plugin_adapters_loaded()
+        adapter = _POLICIES.get(workflow_type)
     if adapter is None:
         raise WorkflowPolicyError(
             "UNREGISTERED_WORKFLOW",

@@ -151,3 +151,31 @@ def test_registered_policy_rejection_isolated_to_workflow_task(conn):
         assert kb.claim_task(conn, standard) is not None
     finally:
         unregister_workflow_policy(policy.workflow_type)
+
+
+def test_adapter_miss_triggers_one_shot_plugin_discovery(conn, monkeypatch):
+    """A lookup miss runs plugin discovery once so plugin-registered adapters
+    are reachable from processes that never triggered discovery themselves."""
+    from hermes_cli.workflows import policy as policy_mod
+    import hermes_cli.plugins as plugins_mod
+
+    monkeypatch.setattr(policy_mod, "_PLUGIN_DISCOVERY_RAN", False)
+    calls = {"n": 0}
+
+    def _fake_discover(force=False):
+        calls["n"] += 1
+        register_workflow_policy(DummyWorkflowPolicy())
+
+    monkeypatch.setattr(plugins_mod, "discover_plugins", _fake_discover)
+    try:
+        task_id = kb.create_task(
+            conn, title="via-plugin", assignee="worker", workflow_type="dummy_workflow"
+        )
+        assert calls["n"] == 1
+        assert kb.get_task(conn, task_id).workflow_type == "dummy_workflow"
+        # A second miss (unknown type) must NOT rediscover — one-shot per process
+        with pytest.raises(WorkflowPolicyError, match="UNREGISTERED_WORKFLOW"):
+            kb.create_task(conn, title="x", assignee="worker", workflow_type="still_missing")
+        assert calls["n"] == 1
+    finally:
+        policy_mod.unregister_workflow_policy("dummy_workflow")
